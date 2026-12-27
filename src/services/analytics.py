@@ -11,7 +11,9 @@ from pathlib import Path
 
 import maxminddb
 
+from src.services.audience import summarize
 from src.services.database import Database
+from src.services.delivery import Delivery, played_intervals
 from src.settings import Settings
 from src.services.traffic import known_bot
 
@@ -38,6 +40,9 @@ class Analytics:
             if settings.geoip_database and Path(settings.geoip_database).is_file()
             else None
         )
+        self.delivery = Delivery(
+            settings.broadcast_chunk_size * 8 / (settings.assumed_bitrate_kbps * 1000)
+        )
         self.purge()
 
     def close(self):
@@ -48,11 +53,16 @@ class Analytics:
         signature = hmac.new(self._key, visitor.encode(), hashlib.sha256).hexdigest()
         return visitor + "." + signature
 
-    def identify(self, cookie: str | None):
+    def identify(self, cookie: str | None, stream_id: str | None = None):
         if cookie and re.fullmatch(r"[0-9a-f]{32}\.[0-9a-f]{64}", cookie):
             visitor = cookie.split(".")[0]
             if hmac.compare_digest(cookie, self.signed(visitor)):
                 return visitor
+        if stream_id:
+            # Cookies disabled: maintain continuity only within this page.
+            return hmac.new(self._key, f"page:{stream_id}".encode(), hashlib.sha256).hexdigest()[
+                :32
+            ]
         return secrets.token_hex(16)
 
     def location(self, peer: str, forwarded: str = ""):
@@ -75,72 +85,6 @@ class Analytics:
             country = record.get("country", {}).get("iso_code")
         return str(address), country
 
-    def visit(
-        self,
-        visitor: str,
-        ip: str,
-        country: str | None,
-        user_agent: str,
-        *,
-        page_view: bool = True,
-        traffic_state: str = "legacy",
-        now: float | None = None,
-    ):
-        now = time.time() if now is None else now
-        with self.database.transaction() as db:
-            db.execute(
-                """INSERT INTO visitors (id, first_seen, last_seen) VALUES (?, ?, ?)
-                       ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen""",
-                (visitor, now, now),
-            )
-            if page_view:
-                cursor = db.execute(
-                    "INSERT INTO visits(visitor_id,at,ip,country,user_agent,traffic_state) VALUES (?,?,?,?,?,?)",
-                    (
-                        visitor,
-                        now,
-                        ip,
-                        country,
-                        user_agent[:512],
-                        "bot" if known_bot(user_agent) else traffic_state,
-                    ),
-                )
-                return str(cursor.lastrowid)
-
-    def visit_token(self, visit_id: str) -> str:
-        signature = hmac.new(self._key, f"visit:{visit_id}".encode(), hashlib.sha256).hexdigest()
-        return f"{visit_id}.{signature}"
-
-    def verified_visit_id(self, token: str):
-        if not re.fullmatch(r"[0-9]{1,20}\.[0-9a-f]{64}", token):
-            return None
-        visit_id = token.split(".")[0]
-        if not hmac.compare_digest(token, self.visit_token(visit_id)):
-            return None
-        with self.database.transaction() as db:
-            return (
-                int(visit_id)
-                if db.execute("SELECT 1 FROM visits WHERE id=?", (visit_id,)).fetchone()
-                else None
-            )
-
-    def confirm_visit(self, token: str, user_agent: str, *, now: float | None = None):
-        if known_bot(user_agent) or not re.fullmatch(r"[0-9]{1,20}\.[0-9a-f]{64}", token):
-            return False
-        visit_id = token.split(".")[0]
-        if not hmac.compare_digest(token, self.visit_token(visit_id)):
-            return False
-        with self.database.transaction() as db:
-            visit = db.execute("SELECT * FROM visits WHERE id=?", (visit_id,)).fetchone()
-            if not visit or known_bot(visit["user_agent"]) or visit["traffic_state"] == "bot":
-                return False
-            if visit["traffic_state"] == "pending":
-                at = time.time() if now is None else now
-                db.execute(
-                    "UPDATE visits SET traffic_state='confirmed', at=? WHERE id=?", (at, visit_id)
-                )
-            return True
-
     def listening(
         self,
         visitor: str,
@@ -150,51 +94,105 @@ class Analytics:
         ip: str,
         country: str | None,
         *,
+        stream_id: str,
         user_agent: str = "",
         now: float | None = None,
     ):
         if known_bot(user_agent):
             return None
         now = time.time() if now is None else now
-        self.visit(visitor, ip, country, "", page_view=False, now=now)
+        spans = self.delivery.spans((visitor, stream_id))
         with self.database.transaction() as db:
             if action == "start":
+                if not spans or spans[-1][1] < now - 20:
+                    return None
+                # One native player per page. A new play supersedes an unreported stop.
+                db.execute(
+                    """UPDATE listening_sessions SET ended_at=last_seen
+                       WHERE visitor_id=? AND stream_id=? AND ended_at IS NULL""",
+                    (visitor, stream_id),
+                )
+                db.execute(
+                    """INSERT INTO visitors (id, first_seen, last_seen) VALUES (?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen""",
+                    (visitor, now, now),
+                )
                 session_id = secrets.token_hex(16)
                 db.execute(
                     """INSERT INTO listening_sessions
-                    (id,visitor_id,started_at,last_seen,position,ip,country,user_agent) VALUES (?,?,?,?,?,?,?,?)""",
-                    (session_id, visitor, now, now, position, ip, country, user_agent[:512]),
+                    (id,visitor_id,started_at,last_seen,position,ip,country,user_agent,stream_id)
+                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        session_id,
+                        visitor,
+                        now,
+                        now,
+                        position,
+                        ip,
+                        country,
+                        user_agent[:512],
+                        stream_id,
+                    ),
                 )
                 return session_id
             session = db.execute(
-                "SELECT * FROM listening_sessions WHERE id=? AND visitor_id=?",
-                (session_id, visitor),
+                """SELECT * FROM listening_sessions WHERE id=? AND visitor_id=?
+                   AND stream_id=? AND ended_at IS NULL""",
+                (session_id, visitor, stream_id),
             ).fetchone()
-            if session is None or session["ended_at"] is not None:
+            if session is None:
                 return None
-            credited_until = db.execute(
-                "SELECT credited_until FROM visitors WHERE id=?", (visitor,)
-            ).fetchone()[0]
-            elapsed = max(0, now - session["last_seen"])
-            progress = max(0, position - session["position"])
-            # Delayed/background heartbeats do not fill hours of silence, and
-            # overlapping tabs cannot multiply one listener's listening time.
-            credit = min(elapsed, progress, 20, max(0, now - credited_until))
+            if now < session["last_seen"]:
+                return session_id
+            since = session["last_seen"]
+            if session["advancing"]:
+                # Small variations in HTTP latency should not subtract time on
+                # every heartbeat. Carry the player's timeline across that jitter.
+                previous = db.execute(
+                    """SELECT end FROM playback_intervals WHERE session_id=?
+                       ORDER BY start DESC LIMIT 1""",
+                    (session_id,),
+                ).fetchone()
+                if previous and 0 <= since - previous["end"] <= 1:
+                    since = previous["end"]
+            credit = 0.0
+            for start, end in played_intervals(spans, since, now, position - session["position"]):
+                credit += end - start
+                # Keep continuous playback compact instead of storing every heartbeat.
+                updated = db.execute(
+                    """UPDATE playback_intervals SET end=?
+                       WHERE session_id=? AND end=? AND country IS ?""",
+                    (end, session_id, start, country),
+                ).rowcount
+                if not updated:
+                    db.execute(
+                        "INSERT INTO playback_intervals VALUES (?,?,?,?)",
+                        (session_id, start, end, country),
+                    )
             db.execute(
                 """UPDATE listening_sessions SET last_seen=?,position=?,seconds=seconds+?,
-                          ended_at=? WHERE id=?""",
-                (now, position, credit, now if action == "stop" else None, session_id),
+                          ended_at=?,advancing=?,ip=?,country=? WHERE id=?""",
+                (
+                    now,
+                    position,
+                    credit,
+                    now if action == "stop" else None,
+                    credit > 0,
+                    ip,
+                    country,
+                    session_id,
+                ),
             )
-            db.execute(
-                "UPDATE visitors SET credited_until=max(credited_until,?) WHERE id=?",
-                (now, visitor),
-            )
+            db.execute("UPDATE visitors SET last_seen=? WHERE id=?", (now, visitor))
             return session_id
 
     def purge(self):
-        cutoff = time.time() - self.settings.analytics_retention_days * 86400
+        now = time.time()
+        self.delivery.purge(now)
+        cutoff = now - self.settings.analytics_retention_days * 86400
         with self.database.transaction() as db:
             db.execute("DELETE FROM visits WHERE at < ?", (cutoff,))
+            db.execute("DELETE FROM playback_intervals WHERE end < ?", (cutoff,))
             db.execute("DELETE FROM listening_sessions WHERE last_seen < ?", (cutoff,))
             db.execute(
                 """DELETE FROM visitors WHERE last_seen < ?
@@ -205,106 +203,32 @@ class Analytics:
 
     def summary(self, days: int, *, now: float | None = None):
         now = time.time() if now is None else now
-        cutoff = now - days * 86400
+        cutoff = (now // 86400 - days + 1) * 86400
+        # Old builds recorded only accumulated seconds. Approximate their
+        # placement by anchoring at last_seen, never counting the whole span.
         with self.database.transaction() as db:
-            totals = dict(
-                db.execute(
-                    """SELECT COUNT(*) AS visits, COUNT(DISTINCT visitor_id) AS visitors
-                                        FROM audience_visits WHERE at >= ?""",
-                    (cutoff,),
-                ).fetchone()
-            )
-            totals.update(
-                dict(
-                    db.execute(
-                        """SELECT COUNT(*) AS sessions,
-                COALESCE(SUM(seconds), 0) AS listening_seconds FROM audience_sessions
-                WHERE started_at >= ?""",
-                        (cutoff,),
-                    ).fetchone()
-                )
-            )
-            totals["listening_now"] = db.execute(
-                """SELECT COUNT(DISTINCT visitor_id)
-                FROM audience_sessions WHERE ended_at IS NULL AND last_seen > ?""",
-                (now - 20,),
-            ).fetchone()[0]
-            countries = [
-                dict(row)
-                for row in db.execute(
-                    """SELECT COALESCE(country,'unknown') AS country,
-                COUNT(*) AS visits, COUNT(DISTINCT visitor_id) AS visitors FROM audience_visits
-                WHERE at >= ? GROUP BY country ORDER BY visits DESC""",
-                    (cutoff,),
-                )
-            ]
-            listeners = [
-                dict(row)
-                for row in db.execute(
-                    """SELECT s.visitor_id,
-                COUNT(*) AS sessions, SUM(s.seconds) AS listening_seconds,
-                MAX(s.last_seen) AS last_seen,
-                (SELECT v.ip FROM audience_visits v WHERE v.visitor_id=s.visitor_id ORDER BY v.at DESC LIMIT 1) AS ip,
-                (SELECT v.country FROM audience_visits v WHERE v.visitor_id=s.visitor_id ORDER BY v.at DESC LIMIT 1) AS country
-                FROM audience_sessions s WHERE s.started_at >= ?
-                GROUP BY s.visitor_id HAVING SUM(s.seconds)>0 ORDER BY listening_seconds DESC LIMIT 50""",
-                    (cutoff,),
-                )
-            ]
-            visits = [
-                dict(row)
-                for row in db.execute(
-                    """SELECT v.visitor_id,v.at,v.ip,v.country,v.user_agent,
-                    COALESCE(o.status,'not_checked') AS observation_status
-                FROM audience_visits v LEFT JOIN visit_observations o ON o.visit_id=v.id
-                WHERE v.at >= ? ORDER BY v.at DESC LIMIT 100""",
-                    (cutoff,),
-                )
-            ]
-            daily = [
-                dict(row)
-                for row in db.execute(
-                    """SELECT date(at,'unixepoch') AS day,
-                COUNT(*) AS visits, COUNT(DISTINCT visitor_id) AS visitors
-                FROM audience_visits WHERE at >= ? GROUP BY day ORDER BY day""",
-                    (cutoff,),
-                )
-            ]
-            traffic = dict(
-                db.execute(
-                    """SELECT
-                SUM(CASE WHEN known_bot(user_agent) OR traffic_state='bot' THEN 1 ELSE 0 END) AS bots,
-                SUM(CASE WHEN traffic_state='pending' AND NOT known_bot(user_agent) THEN 1 ELSE 0 END) AS unconfirmed,
-                SUM(CASE WHEN traffic_state='legacy' AND NOT known_bot(user_agent) THEN 1 ELSE 0 END) AS legacy
-                FROM visits WHERE at >= ?""",
-                    (cutoff,),
-                ).fetchone()
-            )
-            observation_counts = {
-                row["status"]: row["count"]
-                for row in db.execute(
-                    """SELECT COALESCE(o.status,'not_checked') AS status, COUNT(*) AS count
-                FROM visits v LEFT JOIN visit_observations o ON o.visit_id=v.id
-                WHERE v.at >= ? GROUP BY COALESCE(o.status,'not_checked')""",
-                    (cutoff,),
-                )
-            }
+            rows = db.execute(
+                """SELECT s.id,s.visitor_id,s.stream_id,s.advancing,s.last_seen,s.ended_at,
+                          s.ip,s.user_agent,COALESCE(o.status,'not_checked') AS status,
+                          CASE WHEN s.stream_id IS NULL THEN s.country ELSE p.country END AS country,
+                          COALESCE(p.start, max(s.started_at,s.last_seen-s.seconds)) AS start,
+                          COALESCE(p.end,s.last_seen) AS end
+                   FROM audience_sessions s
+                   LEFT JOIN playback_intervals p ON p.session_id=s.id
+                   LEFT JOIN listening_observations o ON o.session_id=s.id
+                   WHERE s.last_seen>=? AND s.seconds>0 AND (p.end>? OR s.stream_id IS NULL)
+                   ORDER BY s.visitor_id, start, end, s.id""",
+                (cutoff, cutoff),
+            ).fetchall()
+        result = summarize(rows, cutoff, now, self.delivery.active(now))
+        result["observation"]["enabled"] = bool(
+            self.settings.turnstile_site_key
+            and self.settings.turnstile_secret_key.get_secret_value()
+        )
         return {
-            "observation": {
-                "mode": "observe_only",
-                "enabled": bool(
-                    self.settings.turnstile_site_key
-                    and self.settings.turnstile_secret_key.get_secret_value()
-                ),
-                "counts": observation_counts,
-            },
-            "traffic_filter": {k: v or 0 for k, v in traffic.items()},
+            **result,
             "days": days,
-            "totals": totals,
-            "countries": countries,
-            "listeners": listeners,
-            "visits": visits,
-            "daily": daily,
+            "timezone": "UTC",
             "geoip_available": self._geo is not None,
             "geoip_provider": (
                 "DB-IP Lite"

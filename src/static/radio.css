@@ -50,3 +50,17 @@ footer { position: fixed; left: 0; right: 0; bottom: 0; padding: 12px 0; backgro
   .radio-page { margin-top: 0; margin-left: 12px; }
   h1 { font-size: 26px; }
 }
+
+.stats-page nav { margin: 24px 0 16px; }
+.stats-page button { border: 0; background: none; padding: 4px 0; color: inherit; text-decoration: underline; }
+.stats-page button[aria-pressed="true"] { font-weight: bold; text-decoration: none; }
+.stats-page summary { cursor: pointer; }
+.stats-page details p { max-width: 640px; }
+.stats-page td:last-child, .stats-page th:last-child { text-align: right; }
+.stats-page #metrics th { font-weight: normal; white-space: normal; }
+.stats-page #status:empty { display: none; }
+@media (max-width: 480px) {
+  .stats-page th, .stats-page td { padding: 4px; }
+  .stats-page td:nth-child(2) { white-space: normal; }
+  .stats-page #metrics td { white-space: nowrap; }
+}

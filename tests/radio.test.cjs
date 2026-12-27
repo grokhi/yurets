@@ -21,7 +21,7 @@ class Element {
   }
   async emit(name) { for (const handler of this.handlers.get(name) || []) await handler({}); }
   async play() {
-    assert.equal(this.src, '/stream');
+    assert.equal(this.src, '/stream?play=tab');
     this.paused = false; this.downloading = true; this.connections++;
     await this.emit('play');
     await this.emit('playing');
@@ -43,7 +43,7 @@ async function setup({empty = false, media = false, timezone = 'UTC', start = '2
   const html = fs.readFileSync('src/static/index.html', 'utf8');
   const audio = html.match(/<audio\b[^>]*>/)[0];
   assert.match(audio, /preload="none"/);
-  get('player').src = audio.match(/src="([^"]+)"/)[1];
+  get('player').src = audio.match(/src="([^"]+)"/)[1] + '?play=tab';
   const metadata = '<img src=x onerror=alert(1)>';
   const handlers = new Map();
   const mediaSession = {setActionHandler: (name, handler) => handlers.set(name, handler)};
@@ -104,7 +104,7 @@ test('opening the site does not play or count listening; table metadata is plain
 test('native Play counts progress; Pause releases audio; next Play joins a fresh stream', async () => {
   const ui = await setup();
   await ui.player.play(); await settle();
-  ui.player.currentTime = 10; ui.intervals.get(10000)(); await settle();
+  ui.clock.value += 10000; ui.player.currentTime = 10; ui.intervals.get(10000)(); await settle();
   ui.player.currentTime = 12; await ui.player.pause(); await settle();
   assert.deepEqual(ui.events.map(e => [e.action, e.position]), [['start', 0], ['heartbeat', 10], ['stop', 12]]);
   assert.equal(ui.player.downloading, false);
@@ -198,4 +198,25 @@ test('slow response for an old timezone cannot replace current day', async () =>
   ui.pending[0](); await old;
   assert.equal(ui.get('schedule-date').textContent, '29.10.2026 · Asia/Almaty');
   assert.equal(ui.get('schedule').children[0].children[0].textContent, '05:00–24:00');
+});
+
+test('progress is reported early, even without timers, and muting stops credit', async () => {
+  const ui = await setup();
+  await ui.player.play();
+  ui.player.currentTime = 1.2;
+  await ui.player.emit('timeupdate'); await settle();
+  ui.player.muted = true;
+  await ui.player.emit('volumechange'); await settle();
+  ui.clock.value += 60000;
+  ui.player.currentTime = 61;
+  await ui.player.emit('timeupdate'); await settle();
+  ui.player.muted = false;
+  await ui.player.emit('volumechange'); await settle();
+  ui.clock.value += 60000;
+  ui.player.currentTime = 121;
+  await ui.player.emit('timeupdate'); await settle();
+  assert.deepEqual(ui.events.map(e => [e.action, e.position]), [
+    ['start', 0], ['heartbeat', 1.2], ['stop', 1.2], ['start', 61], ['heartbeat', 121],
+  ]);
+  assert.ok(ui.events.every(e => e.stream_id === 'tab'));
 });

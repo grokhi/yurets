@@ -37,6 +37,7 @@ class Database:
                     id INTEGER PRIMARY KEY, visitor_id TEXT NOT NULL REFERENCES visitors(id),
                     at REAL NOT NULL, ip TEXT NOT NULL, country TEXT, user_agent TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS visits_visitor ON visits(visitor_id);
                 CREATE INDEX IF NOT EXISTS visits_at ON visits(at);
                 CREATE TABLE IF NOT EXISTS visit_observations (
                     visit_id INTEGER PRIMARY KEY REFERENCES visits(id) ON DELETE CASCADE,
@@ -48,6 +49,16 @@ class Database:
                     position REAL NOT NULL, seconds REAL NOT NULL DEFAULT 0,
                     ip TEXT NOT NULL, country TEXT
                 );
+                CREATE TABLE IF NOT EXISTS playback_intervals (
+                    session_id TEXT NOT NULL REFERENCES listening_sessions(id) ON DELETE CASCADE,
+                    start REAL NOT NULL, end REAL NOT NULL CHECK(end > start),
+                    country TEXT, PRIMARY KEY (session_id, start)
+                );
+                CREATE INDEX IF NOT EXISTS intervals_end ON playback_intervals(end);
+                CREATE TABLE IF NOT EXISTS listening_observations (
+                    session_id TEXT PRIMARY KEY REFERENCES listening_sessions(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL, reason TEXT, at REAL NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS sessions_started ON listening_sessions(started_at);
                 CREATE INDEX IF NOT EXISTS sessions_visitor ON listening_sessions(visitor_id);
             """)
@@ -56,6 +67,8 @@ class Database:
         with self.transaction() as db:
             for table, column, declaration in (
                 ("visits", "traffic_state", "TEXT NOT NULL DEFAULT 'legacy'"),
+                ("listening_sessions", "stream_id", "TEXT"),
+                ("listening_sessions", "advancing", "INTEGER NOT NULL DEFAULT 0"),
                 ("listening_sessions", "user_agent", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:

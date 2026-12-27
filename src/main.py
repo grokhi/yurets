@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html as html_utils
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from src.api.routes import router, set_listener_cookie, visitor_context
+from src.api.routes import router, set_listener_cookie
 from src.services.analytics import Analytics
 from src.services.observation import Observation
 from src.services.database import Database
@@ -69,23 +70,14 @@ def create_app(settings: Settings | None = None, *, source=None) -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     async def index(request: Request):
-        visitor, ip, country = visitor_context(request)
-        # Browser navigation with a user gesture also covers JS-disabled browsers.
-        navigation = (
-            request.headers.get("sec-fetch-mode") == "navigate"
-            and request.headers.get("sec-fetch-dest") == "document"
-            and request.headers.get("sec-fetch-user") == "?1"
+        visitor = app.state.analytics.identify(request.cookies.get(app.state.analytics.cookie_name))
+        # A page-specific nonce links the player to its own stream, never to an IP.
+        stream_id = secrets.token_hex(16)
+        html = (
+            (static_dir / "index.html")
+            .read_text()
+            .replace('src="/stream"', f'src="/stream?play={stream_id}"')
         )
-        visit_id = await asyncio.to_thread(
-            app.state.analytics.visit,
-            visitor,
-            ip,
-            country,
-            request.headers.get("user-agent", ""),
-            traffic_state="navigation" if navigation else "pending",
-        )
-        token = app.state.analytics.visit_token(visit_id)
-        html = (static_dir / "index.html").read_text().replace("__VISIT_TOKEN__", token)
         site_key = settings.turnstile_site_key if app.state.observation.enabled else ""
         html = html.replace("__TURNSTILE_SITE_KEY__", html_utils.escape(site_key, quote=True))
         response = HTMLResponse(html)

@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import re
 import socket
 import subprocess
 import tempfile
@@ -63,6 +64,7 @@ class LiveRadioTests(unittest.IsolatedAsyncioTestCase):
                 plex_token="test-only",
                 plex_library_id="1",
                 timezone="UTC",
+                secure_cookies=False,
             )
             source = PlexSource(settings, httpx.AsyncClient(transport=httpx.MockTransport(plex)))
             app = create_app(settings, source=source)
@@ -82,7 +84,23 @@ class LiveRadioTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.fail("The Plex pipeline did not become ready")
                     self.assertEqual((await client.get("/health")).status_code, 200)
-                    self.assertEqual((await client.get("/")).status_code, 200)
+                    home = await client.get("/")
+                    self.assertEqual(home.status_code, 200)
+                    stream_id = re.search(r"/stream\?play=([a-f0-9]{32})", home.text)[1]
+
+                    async def report(action, position, session=None):
+                        response = await client.post(
+                            "/api/listening",
+                            json={
+                                "action": action,
+                                "position": position,
+                                "session_id": session,
+                                "stream_id": stream_id,
+                            },
+                        )
+                        return response.json()["session_id"]
+
+                    self.assertIsNone(await report("start", 0))
                     before = app.state.streamer.diagnostics()["master"]["tracks_started"]
                     queue = (await client.get("/api/queue")).json()["tracks"]
                     observed = set()
@@ -95,10 +113,13 @@ class LiveRadioTests(unittest.IsolatedAsyncioTestCase):
                     observer = asyncio.create_task(observe())
                     audio = bytearray()
                     try:
-                        async with client.stream("GET", "/stream") as response:
+                        async with client.stream("GET", f"/stream?play={stream_id}") as response:
                             self.assertEqual(response.status_code, 200)
                             self.assertEqual(response.headers["content-type"], "audio/mpeg")
                             async for chunk in response.aiter_bytes():
+                                if not audio:
+                                    session = await report("start", 0)
+                                    self.assertIsNotNone(session)
                                 audio.extend(chunk)
                                 if len(audio) >= 400_000:
                                     break
@@ -108,6 +129,12 @@ class LiveRadioTests(unittest.IsolatedAsyncioTestCase):
                             await observer
                         except asyncio.CancelledError:
                             pass
+                    self.assertEqual(await report("stop", 10, session), session)
+                    stats = (await client.get("/api/analytics")).json()["totals"]
+                    self.assertEqual(stats["listeners"], 1)
+                    self.assertEqual(stats["listening_now"], 0)
+                    self.assertGreater(stats["listening_seconds"], 0)
+                    self.assertLessEqual(stats["listening_seconds"], 10)
                     self.assertIn(queue[0]["id"], observed)
                     self.assertGreater(
                         app.state.streamer.diagnostics()["master"]["tracks_started"], before

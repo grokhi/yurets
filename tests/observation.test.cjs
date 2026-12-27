@@ -7,16 +7,19 @@ function setup({key = 'public-key', visibility = 'visible'} = {}) {
   let widget;
   const document = {
     visibilityState: visibility,
-    querySelector: selector => ({content: selector.includes('site-key') ? key : '1.signature'}),
+    querySelector: selector => ({content: selector.includes('site-key') ? key : 'session'}),
     createElement: tag => ({tag}),
     head: {append: node => scripts.push(node)}, body: {append: () => {}},
     addEventListener: (name, callback) => handlers.set(name, callback),
   };
+  const window = {turnstile: {render: (_, options) => { widget = options; }}};
   vm.runInNewContext(fs.readFileSync('src/static/observation.js', 'utf8'), {
-    document, window: {turnstile: {render: (_, options) => { widget = options; }}},
+    document, window,
     setTimeout: callback => timers.push(callback),
     fetch: async (url, options) => { calls.push({url, body: JSON.parse(options.body)}); },
   });
+  assert.equal(scripts.length, 0);
+  window.observeListening?.("session");
   return {scripts, calls, timers, handlers, document, widget: () => widget};
 }
 test('missing configuration makes no external requests', () => {
@@ -30,10 +33,10 @@ test('hidden page waits; result goes only to observation, exactly once', () => {
   ui.document.visibilityState = 'visible';
   ui.handlers.get('visibilitychange')();
   ui.scripts[0].onload();
-  assert.equal(ui.widget().cData, '1_signature');
+  assert.equal(ui.widget().cData, 'session');
   ui.widget().callback('provider-token');
   ui.timers[0]();
-  assert.deepEqual(ui.calls, [{url: '/api/observation', body: {token: '1.signature', response: 'provider-token'}}]);
+  assert.deepEqual(ui.calls, [{url: '/api/observation', body: {token: 'session', response: 'provider-token'}}]);
 });
 test('blocked script and widget errors report unknown without audience events', () => {
   for (const failure of ['script', 'widget', 'timeout']) {
@@ -41,6 +44,6 @@ test('blocked script and widget errors report unknown without audience events', 
     if (failure === 'script') ui.scripts[0].onerror();
     else if (failure === 'widget') { ui.scripts[0].onload(); ui.widget()['error-callback'](); }
     else ui.timers[0]();
-    assert.deepEqual(ui.calls, [{url: '/api/observation', body: {token: '1.signature', response: null}}]);
+    assert.deepEqual(ui.calls, [{url: '/api/observation', body: {token: 'session', response: null}}]);
   }
 });

@@ -5,30 +5,44 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Статистика — Юрец</title>
   <link rel="icon" href="/static/favicon.svg?v=2" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/radio.css?v=6">
-  <script src="/static/stats.js?v=4" defer></script>
+  <link rel="stylesheet" href="/static/radio.css?v=7">
+  <script src="/static/stats.js?v=5" defer></script>
 </head>
-<body>
+<body class="stats-page">
   <main>
     <h1>Статистика радио Юрец</h1>
     <p><a href="/">← Вернуться к эфиру</a></p>
-    <p><label for="period">За последние </label><select id="period"><option value="1">сутки</option><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select> <button id="refresh" type="button">Обновить</button></p>
+    <nav id="period" aria-label="Период">
+      <button type="button" value="1" aria-pressed="false">Сегодня</button> ·
+      <button type="button" value="7" aria-pressed="false">7 дней</button> ·
+      <button type="button" value="30" aria-pressed="true">30 дней</button> ·
+      <button type="button" value="90" aria-pressed="false">90 дней</button>
+    </nav>
     <p id="status" role="status">Загрузка…</p>
-    <div class="table-wrap" role="region" aria-label="Общая статистика" tabindex="0"><table><tbody id="metrics"></tbody></table></div>
-    <h2 id="observation-label">Наблюдение за автоматизацией</h2>
-    <p id="observation-note"></p>
-    <div class="table-wrap" role="region" aria-labelledby="observation-label" tabindex="0"><table><thead><tr><th scope="col">Результат Turnstile</th><th scope="col">Запросов страниц</th></tr></thead><tbody id="observation"></tbody></table></div>
+    <table aria-label="Общая статистика"><tbody id="metrics"></tbody></table>
     <h2 id="listeners-label">Самые преданные слушатели</h2>
-    <div class="table-wrap" role="region" aria-labelledby="listeners-label" tabindex="0"><table><thead><tr><th scope="col">Слушатель</th><th scope="col">В эфире</th><th scope="col">Сеансов</th><th scope="col">Страна</th><th scope="col">Последний IP</th><th scope="col">Был здесь</th></tr></thead><tbody id="listeners"></tbody></table></div>
-    <h2 id="countries-label">Откуда приходят</h2>
-    <div class="table-wrap" role="region" aria-labelledby="countries-label" tabindex="0"><table><thead><tr><th scope="col">Страна</th><th scope="col">Посещений</th><th scope="col">Браузеров</th></tr></thead><tbody id="countries"></tbody></table></div>
-    <h2 id="daily-label">Посещения по дням (UTC)</h2>
-    <div class="table-wrap" role="region" aria-labelledby="daily-label" tabindex="0"><table><thead><tr><th scope="col">День</th><th scope="col">Посещений</th><th scope="col">Браузеров</th></tr></thead><tbody id="daily"></tbody></table></div>
-    <h2 id="visits-label">Последние посещения</h2>
-    <div class="table-wrap" role="region" aria-labelledby="visits-label" tabindex="0"><table><thead><tr><th scope="col">Когда</th><th scope="col">Слушатель</th><th scope="col">IP</th><th scope="col">Страна</th><th scope="col">Браузер</th><th scope="col">Turnstile</th></tr></thead><tbody id="visits"></tbody></table></div>
-    <p class="note">Статистика открыта для всех, включая IP и историю посещений.</p>
-    <p class="note" id="notes"></p>
-    <p class="note">Известные роботы исключены. Новые посещения учитываются по открытию страницы в браузере; запуск музыки не обязателен. Полностью отличить человека от бота невозможно. Один слушатель здесь — один браузер с сохранённым cookie. Имя человека не определяется. Время учитывается по воспроизведению: паузы и ожидание загрузки исключены, одновременные вкладки не удваивают результат. При закрытии страницы или потере связи последние секунды могут не попасть в статистику. В период входят сеансы, начатые за выбранное время.</p>
+    <div class="table-wrap" role="region" aria-labelledby="listeners-label" tabindex="0">
+      <table><thead><tr><th>Слушатель</th><th>Страна</th><th>Дней</th><th>Прослушано</th></tr></thead><tbody id="listeners"></tbody></table>
+    </div>
+    <h2 id="countries-label">География слушателей</h2>
+    <div class="table-wrap" role="region" aria-labelledby="countries-label" tabindex="0">
+      <table><thead><tr><th>Страна</th><th>Слушателей</th><th>Прослушано</th></tr></thead><tbody id="countries"></tbody></table>
+    </div>
+    <h2 id="daily-label">Прослушивания по дням (UTC)</h2>
+    <div class="table-wrap" role="region" aria-labelledby="daily-label" tabindex="0">
+      <table><thead><tr><th>Дата</th><th>Слушателей</th><th>Прослушано</th></tr></thead><tbody id="daily"></tbody></table>
+    </div>
+    <details>
+      <summary>Подробности</summary>
+      <p>Один слушатель — один браузер с сохранённым cookie. Вернувшиеся слушали в разные дни выбранного периода.</p>
+      <p>Перерывы до минуты объединяют прослушивания в один сеанс. Сами перерывы в его длительность не входят.</p>
+      <p id="notes"></p>
+      <p id="observation-note"></p>
+      <div class="table-wrap" role="region" aria-label="Последние подключения слушателей" tabindex="0">
+        <table><thead><tr><th>Последний сигнал</th><th>Слушатель</th><th>IP</th><th>Turnstile</th><th>Браузер</th></tr></thead><tbody id="details"></tbody></table>
+      </div>
+    </details>
+    <p class="note" id="credit"></p>
   </main>
   <footer>Powered by sovbak yebak experience.</footer>
 </body>

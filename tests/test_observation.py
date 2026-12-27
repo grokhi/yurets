@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -23,10 +24,14 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 db = Database(Path(temp) / "test.sqlite3")
                 analytics = Analytics(settings, db)
-                visit = analytics.visit(
-                    analytics.identify(None), "8.8.8.8", "US", "Safari", traffic_state="confirmed"
+                now = time.time()
+                analytics.delivery.sent(("browser", "stream"), now=now - 10)
+                token = analytics.listening(
+                    "browser", "start", None, 0, "ip", "US", stream_id="stream", now=now - 10
                 )
-                token = analytics.visit_token(visit)
+                analytics.listening(
+                    "browser", "stop", token, 10, "ip", "US", stream_id="stream", now=now
+                )
                 calls = []
 
                 def handler(request):
@@ -43,7 +48,7 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
                             "success": True,
                             "hostname": "yurets.you",
                             "action": "wrong" if outcome == "mismatch" else "audience_observe",
-                            "cdata": token.replace(".", "_"),
+                            "cdata": token,
                         },
                     )
 
@@ -52,17 +57,17 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 try:
                     baseline = analytics.summary(30)["totals"]
-                    result = await service.record(visit, token, "widget-response")
+                    result = await service.record(token, "widget-response")
                     self.assertEqual(result, "not_passed" if outcome == "mismatch" else outcome)
-                    self.assertEqual(await service.record(visit, token, "widget-response"), result)
+                    self.assertEqual(await service.record(token, "widget-response"), result)
                     self.assertEqual(len(calls), 1)
                     summary = analytics.summary(30)
                     self.assertEqual(summary["totals"], baseline)
                     self.assertEqual(summary["observation"]["counts"], {result: 1})
                     self.assertNotIn("secret-test", str(summary))
                     self.assertNotIn("widget-response", str(summary))
-                    self.assertIsNone(analytics.verified_visit_id("1." + "0" * 64))
-                    self.assertEqual(analytics.verified_visit_id(token), int(visit))
+                    self.assertIsNone(await service.record("0" * 32, "widget-response"))
+                    self.assertEqual(summary["totals"]["listeners"], 1)
                 finally:
                     await service.close()
                     analytics.close()
@@ -73,7 +78,8 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
             settings = Settings(_env_file=None, _env_prefix="YURETS_TEST_", data_dir=temp)
             db = Database(Path(temp) / "test.sqlite3")
             analytics = Analytics(settings, db)
-            visit = analytics.visit(analytics.identify(None), "8.8.8.8", "US", "Safari")
+            analytics.delivery.sent(("browser", "stream"))
+            token = analytics.listening("browser", "start", None, 0, "ip", "US", stream_id="stream")
 
             def unexpected(_):
                 raise AssertionError("Must not contact provider")
@@ -82,14 +88,10 @@ class ObservationTests(unittest.IsolatedAsyncioTestCase):
                 settings, db, httpx.AsyncClient(transport=httpx.MockTransport(unexpected))
             )
             try:
-                self.assertEqual(
-                    await service.record(visit, analytics.visit_token(visit), None), "disabled"
-                )
+                self.assertEqual(await service.record(token, None), "disabled")
                 service.enabled = True
-                self.assertEqual(
-                    await service.record(visit, analytics.visit_token(visit), None), "unavailable"
-                )
-                self.assertEqual(analytics.summary(30)["totals"]["visits"], 1)
+                self.assertEqual(await service.record(token, None), "unavailable")
+                self.assertEqual(analytics.summary(30)["totals"]["listeners"], 0)
             finally:
                 await service.close()
                 analytics.close()

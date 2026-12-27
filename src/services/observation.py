@@ -20,18 +20,22 @@ class Observation:
     async def close(self):
         await self.client.aclose()
 
-    async def record(self, visit_id, page_token, response_token):
+    async def record(self, session_id, response_token):
         if not self.enabled:
             return "disabled"
         with self.database.transaction() as db:
-            # One provider request per page; duplicate callbacks cannot replay tokens.
+            if not db.execute(
+                "SELECT 1 FROM listening_sessions WHERE id=?", (session_id,)
+            ).fetchone():
+                return None
+            # One provider request per playback session; duplicate callbacks cannot replay tokens.
             inserted = db.execute(
-                "INSERT OR IGNORE INTO visit_observations(visit_id,status,at) VALUES (?, 'pending', ?)",
-                (visit_id, time.time()),
+                "INSERT OR IGNORE INTO listening_observations(session_id,status,at) VALUES (?, 'pending', ?)",
+                (session_id, time.time()),
             ).rowcount
             if not inserted:
                 return db.execute(
-                    "SELECT status FROM visit_observations WHERE visit_id=?", (visit_id,)
+                    "SELECT status FROM listening_observations WHERE session_id=?", (session_id,)
                 ).fetchone()[0]
         status, reason = "unavailable", "browser_unavailable"
         if response_token:
@@ -52,7 +56,7 @@ class Observation:
                     if (
                         data.get("hostname") in self.settings.turnstile_hostnames
                         and data.get("action") == self.action
-                        and data.get("cdata") == page_token.replace(".", "_")
+                        and data.get("cdata") == session_id
                     ):
                         status, reason = "passed", "verified"
                     else:
@@ -68,7 +72,7 @@ class Observation:
                     self._slots.release()
         with self.database.transaction() as db:
             db.execute(
-                "UPDATE visit_observations SET status=?,reason=? WHERE visit_id=?",
-                (status, reason, visit_id),
+                "UPDATE listening_observations SET status=?,reason=? WHERE session_id=?",
+                (status, reason, session_id),
             )
         return status

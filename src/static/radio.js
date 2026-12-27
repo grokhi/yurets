@@ -1,7 +1,13 @@
 (() => {
   const player = document.getElementById('player');
   const status = document.getElementById('playback-status');
+  const stream_id = new URL(player.src, window.location.href).searchParams.get('play');
+  let playing = false;
   let listening = false;
+  let lastReport = 0;
+  let initialPosition = 0;
+  let firstProgress = false;
+  let lastPosition = 0;
   let session = null;
   let events = Promise.resolve();
 
@@ -44,25 +50,55 @@
     return response.json();
   }
   const position = () => Number.isFinite(player.currentTime) ? player.currentTime : 0;
-  function event(action) {
+  function event(type) {
     const at = position();
     events = events.then(async () => {
-      if (action !== 'start' && !session) return;
+      // Recover after offline / failed starts without waiting for another Play.
+      const action = type === 'heartbeat' && !session ? 'start' : type;
+      if (action === 'stop' && !session) return;
+      if (action === 'start') session = null;
       try {
         const response = await fetch('/api/listening', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({action, session_id: session, position: at}),
-          keepalive: action === 'stop',
+          body: JSON.stringify({stream_id, action, session_id: session, position: at}),
+          keepalive: true,
+          signal: window.AbortSignal?.timeout?.(8000),
         });
         if (!response.ok) return;
         const result = await response.json();
-        session = action === 'stop' ? null : result.session_id;
+        session = result.session_id;
+        if (session && action === 'start') window.observeListening?.(session);
       } catch (_) { /* Statistics must never interrupt playback. */ }
+      finally { if (action === 'stop') session = null; }
     });
   }
   function stopCounting() {
     if (listening) { listening = false; event('stop'); }
   }
+  function syncCounting() {
+    if (!playing || player.paused || player.muted || player.volume === 0 || player.seeking) {
+      stopCounting();
+    } else if (!listening) {
+      listening = true;
+      lastReport = Date.now();
+      initialPosition = lastPosition = position();
+      firstProgress = false;
+      event('start');
+    }
+  }
+  function report() {
+    if (!listening || player.paused) return;
+    if (position() > initialPosition) firstProgress = true;
+    lastPosition = position();
+    lastReport = Date.now();
+    event('heartbeat');
+  }
+  player.addEventListener('timeupdate', () => {
+    if ((!firstProgress && position() - initialPosition >= 1) || Date.now() - lastReport >= 10000) report();
+  });
+  player.addEventListener('volumechange', syncCounting);
+  player.addEventListener('seeking', stopCounting);
+  player.addEventListener('seeked', syncCounting);
   player.addEventListener('play', () => {
     status.textContent = 'Подключение к эфиру…';
   });
@@ -70,10 +106,12 @@
     if (player.paused) return;
     status.textContent = 'В эфире';
     playbackState('playing');
-    if (!listening) { listening = true; event('start'); }
+    playing = true;
+    syncCounting();
   });
   player.addEventListener('pause', () => {
     if (!player.paused) return;
+    playing = false;
     stopCounting();
     status.textContent = 'Пауза';
     playbackState('paused');
@@ -81,23 +119,33 @@
     // request on load(); the next Play connects to live radio with no old buffer.
     player.load();
   });
-  player.addEventListener('waiting', () => { stopCounting(); status.textContent = 'Буферизация…'; });
+  player.addEventListener('waiting', () => { playing = false; stopCounting(); status.textContent = 'Буферизация…'; });
   player.addEventListener('ended', () => {
+    playing = false;
     stopCounting();
     player.load();
     status.textContent = 'Эфир остановлен.';
     playbackState('none');
   });
   player.addEventListener('error', () => {
+    playing = false;
     stopCounting();
     player.load();
     status.textContent = 'Эфир временно недоступен.';
     playbackState('none');
   });
-  setInterval(() => { if (listening && !player.paused) event('heartbeat'); }, 10000);
+  setInterval(() => { if (Date.now() - lastReport >= 9000) report(); }, 10000);
+  document.addEventListener('visibilitychange', () => {
+    if (position() > lastPosition) report();
+  });
+  window.addEventListener('online', report);
+  window.addEventListener('pageshow', syncCounting);
   window.addEventListener('pagehide', () => {
-    if (session) navigator.sendBeacon('/api/listening', new Blob([
-      JSON.stringify({action: 'stop', session_id: session, position: position()}),
+    if (!listening) return;
+    listening = false;
+    if (!session) { event('stop'); return; }
+    navigator.sendBeacon('/api/listening', new Blob([
+      JSON.stringify({stream_id, action: 'stop', session_id: session, position: position()}),
     ], {type: 'application/json'}));
   });
 

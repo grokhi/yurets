@@ -8,12 +8,10 @@ KNOWN_AUTOMATION = re.compile(
     r"chatgpt-user|claudebot|claude-user|anthropic-ai|perplexitybot|perplexity-user|"
     r"ccbot|ahrefsbot|semrushbot|mj12bot|dotbot|blexbot|dataforseobot|"
     r"facebookexternalhit|meta-externalagent|meta-externalfetcher|twitterbot|"
-    r"slackbot|discordbot|telegrambot|linkedinbot|pinterestbot|^whatsapp/|"
+    r"slackbot|discordbot|telegrambot|linkedinbot|pinterestbot|"
     r"infrawatch|censysinspect|cyberconvoyscout|zgrab|masscan|nmap scripting engine|"
-    r"headlesschrome|lighthouse|pagespeed|uptimerobot|pingdom|statuscake|"
-    r"(?:^|\W)(?:bot|crawler|spider|scraper)(?:\W|$)|"
-    r"^(?:curl|wget|python-requests|python-httpx|python-urllib|go-http-client|"
-    r"apache-httpclient|libwww-perl)/|^yurets-.*verification",
+    r"chrome-lighthouse|uptimerobot|pingdom|statuscake|"
+    r"^(?:curl|wget)/|^yurets-.*verification",
     re.IGNORECASE,
 )
 

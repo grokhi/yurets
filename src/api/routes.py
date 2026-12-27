@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -104,12 +105,22 @@ async def schedule(request: Request, timezone: str | None = Query(default=None, 
 
 
 @router.get("/stream")
-async def stream(request: Request):
+async def stream(request: Request, play: str | None = Query(None, pattern="^[0-9a-f]{32}$")):
     streamer = request.app.state.streamer
     if not streamer.ready:
         raise HTTPException(503, "Эфир временно недоступен", headers={"Retry-After": "5"})
+    analytics = request.app.state.analytics
+    visitor = analytics.identify(request.cookies.get(analytics.cookie_name), play)
+
+    async def measured_stream():
+        async with aclosing(streamer.subscribe()) as audio:
+            async for chunk in audio:
+                yield chunk
+                if play and chunk:
+                    analytics.delivery.sent((visitor, play))
+
     return StreamingResponse(
-        streamer.subscribe(),
+        measured_stream(),
         media_type="audio/mpeg",
         headers={
             "Cache-Control": "no-store",
@@ -118,9 +129,9 @@ async def stream(request: Request):
     )
 
 
-def visitor_context(request: Request):
+def visitor_context(request: Request, stream_id: str):
     analytics = request.app.state.analytics
-    visitor = analytics.identify(request.cookies.get(analytics.cookie_name))
+    visitor = analytics.identify(request.cookies.get(analytics.cookie_name), stream_id)
     ip, country = analytics.location(
         request.client.host if request.client else "unknown",
         request.headers.get("x-forwarded-for", ""),
@@ -140,35 +151,21 @@ def set_listener_cookie(request: Request, response: Response, visitor: str):
     )
 
 
-class VisitConfirmation(BaseModel):
-    token: str = Field(max_length=100)
-
-
-@router.post("/api/visit")
-async def confirm_visit(request: Request, event: VisitConfirmation):
-    confirmed = await asyncio.to_thread(
-        request.app.state.analytics.confirm_visit,
-        event.token,
-        request.headers.get("user-agent", ""),
-    )
-    return {"counted": confirmed}
-
-
 class ObservationEvent(BaseModel):
-    token: str = Field(max_length=100)
+    token: str = Field(pattern="^[0-9a-f]{32}$")
     response: str | None = Field(default=None, max_length=2048)
 
 
 @router.post("/api/observation")
 async def observe(request: Request, event: ObservationEvent):
-    visit_id = await asyncio.to_thread(request.app.state.analytics.verified_visit_id, event.token)
-    if visit_id is None:
-        raise HTTPException(400, "Неизвестное посещение")
-    status = await request.app.state.observation.record(visit_id, event.token, event.response)
+    status = await request.app.state.observation.record(event.token, event.response)
+    if status is None:
+        raise HTTPException(400, "Неизвестный сеанс")
     return {"mode": "observe_only", "status": status}
 
 
 class ListeningEvent(BaseModel):
+    stream_id: str = Field(pattern="^[0-9a-f]{32}$")
     action: Literal["start", "heartbeat", "stop"]
     session_id: str | None = Field(default=None, max_length=64)
     position: float = Field(ge=0, le=1_000_000_000, allow_inf_nan=False)
@@ -176,7 +173,7 @@ class ListeningEvent(BaseModel):
 
 @router.post("/api/listening")
 async def listening(request: Request, event: ListeningEvent):
-    visitor, ip, country = visitor_context(request)
+    visitor, ip, country = visitor_context(request, event.stream_id)
     session_id = await asyncio.to_thread(
         request.app.state.analytics.listening,
         visitor,
@@ -185,6 +182,7 @@ async def listening(request: Request, event: ListeningEvent):
         event.position,
         ip,
         country,
+        stream_id=event.stream_id,
         user_agent=request.headers.get("user-agent", ""),
     )
     response = JSONResponse({"session_id": session_id})
